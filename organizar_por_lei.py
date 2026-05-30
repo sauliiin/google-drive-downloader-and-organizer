@@ -37,7 +37,7 @@ SIF_BASE = "https://sif-piloto.pbh.gov.br"
 LOGIN_URL = f"{SIF_BASE}/Login.php?comp=1&ccsForm=Login"
 AUTO_URL = f"{SIF_BASE}/MostraAuto.php"
 LOGIN_USER = "REMOVIDO"
-LOGIN_PASS = "🤪🤪🤪🤪🤪"
+LOGIN_PASS = "REMOVIDO"
 
 import argparse as _argparse
 
@@ -45,11 +45,13 @@ _parser = _argparse.ArgumentParser()
 _parser.add_argument("--csv", default="assuntos.csv")
 _parser.add_argument("--pdf-dir", default="votos_relatores_pdfs")
 _parser.add_argument("--output-dir", default="pdfs_por_lei")
+_parser.add_argument("--start-index", type=int, default=1)
 _args, _ = _parser.parse_known_args()
 
 CSV_FILE = Path(_args.csv)
 PDF_DIR = Path(_args.pdf_dir)
 OUTPUT_DIR = Path(_args.output_dir)
+START_INDEX = max(1, _args.start_index)
 
 # Pausa entre requisições para não sobrecarregar o servidor (segundos)
 REQUEST_DELAY = 1.0
@@ -225,12 +227,15 @@ def extrair_autos(assunto: str) -> list[tuple[str, str]]:
 # ---------------------------------------------------------------------------
 # Cópia de PDF
 # ---------------------------------------------------------------------------
-def copiar_pdf(pdf: Path, lei: str, output_dir: Path) -> Path:
+def copiar_pdf(pdf: Path, lei: str, output_dir: Path) -> Path | None:
     pasta_lei = output_dir / sanitizar_nome(lei)
     pasta_lei.mkdir(parents=True, exist_ok=True)
     destino = pasta_lei / pdf.name
     if not destino.exists():
-        shutil.copy2(pdf, destino)
+        try:
+            shutil.copy2(pdf, destino)
+        except FileNotFoundError:
+            return None
     return destino
 
 
@@ -271,6 +276,9 @@ def main() -> int:
 
     total = len(registros)
     for i, (protocolo, assunto) in enumerate(registros, 1):
+        if i < START_INDEX:
+            continue
+
         print(f"[{i}/{total}] {protocolo}")
 
         if not assunto:
@@ -320,6 +328,10 @@ def main() -> int:
         for lei in sorted(leis):
             for pdf in pdfs:
                 destino = copiar_pdf(pdf, lei, OUTPUT_DIR)
+                if destino is None:
+                    print(f"  PDF ausente ao copiar: {pdf}")
+                    sem_pdf += 1
+                    continue
                 print(f"  -> {destino.relative_to(OUTPUT_DIR.parent)}")
                 copiados += 1
 

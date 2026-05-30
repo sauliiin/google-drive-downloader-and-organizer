@@ -17,6 +17,7 @@ import io
 import queue
 import re
 import shutil
+import sqlite3
 import sys
 import threading
 import time
@@ -60,6 +61,95 @@ AUTO_RE = re.compile(r"\b(\d{8,14})([A-Z]{2})\b")
 LEI_RE  = re.compile(r"LEI\s+\d+[\./]\d+", re.IGNORECASE)
 
 _SENTINEL = object()   # sinaliza fim de fila para os workers
+
+
+# =============================================================================
+# Cache SQLite
+# =============================================================================
+
+class CacheDB:
+    """
+    Dois caches persistentes em SQLite:
+      - arquivos: índice do Drive (evita reindexar a cada execução)
+      - sif_cache: resultado SIF por file_id (evita re-rodar pdfplumber + SIF)
+    Thread-safe via lock de escrita; leituras usam conexão por thread.
+    """
+
+    def __init__(self, path: Path):
+        self._path = str(path)
+        self._wlock = threading.Lock()
+        self._local = threading.local()
+        with self._conn() as con:
+            con.executescript("""
+                CREATE TABLE IF NOT EXISTS arquivos (
+                    file_id     TEXT PRIMARY KEY,
+                    file_name   TEXT NOT NULL,
+                    file_size   TEXT,
+                    destination TEXT NOT NULL,
+                    instancia   TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS sif_cache (
+                    file_id     TEXT PRIMARY KEY,
+                    leis        TEXT   -- JSON list; NULL = sem lei
+                );
+            """)
+
+    def _conn(self) -> sqlite3.Connection:
+        if not getattr(self._local, "con", None):
+            self._local.con = sqlite3.connect(self._path, check_same_thread=False)
+            self._local.con.execute("PRAGMA journal_mode=WAL")
+        return self._local.con
+
+    # --- índice ---
+
+    def save_arquivo(self, item: "DownloadItem") -> None:
+        with self._wlock:
+            self._conn().execute(
+                "INSERT OR IGNORE INTO arquivos VALUES (?,?,?,?,?)",
+                (item.file_id, item.file_name, item.file_size,
+                 str(item.destination), item.instancia),
+            )
+            self._conn().commit()
+
+    def load_arquivos(self) -> list["DownloadItem"]:
+        rows = self._conn().execute(
+            "SELECT file_id, file_name, file_size, destination, instancia FROM arquivos"
+        ).fetchall()
+        return [DownloadItem(r[0], r[1], r[2], Path(r[3]), r[4]) for r in rows]
+
+    def count_arquivos(self) -> int:
+        return self._conn().execute("SELECT COUNT(*) FROM arquivos").fetchone()[0]
+
+    def clear_arquivos(self) -> None:
+        with self._wlock:
+            self._conn().execute("DELETE FROM arquivos")
+            self._conn().commit()
+
+    # --- cache SIF ---
+
+    def get_sif(self, file_id: str) -> tuple[bool, list[str]]:
+        """Retorna (encontrado, leis). leis=[] significa sem lei."""
+        row = self._conn().execute(
+            "SELECT leis FROM sif_cache WHERE file_id=?", (file_id,)
+        ).fetchone()
+        if row is None:
+            return False, []
+        import json
+        return True, (json.loads(row[0]) if row[0] else [])
+
+    def save_sif(self, file_id: str, leis: list[str]) -> None:
+        import json
+        with self._wlock:
+            self._conn().execute(
+                "INSERT OR REPLACE INTO sif_cache VALUES (?,?)",
+                (file_id, json.dumps(leis) if leis else None),
+            )
+            self._conn().commit()
+
+    def clear_sif(self) -> None:
+        with self._wlock:
+            self._conn().execute("DELETE FROM sif_cache")
+            self._conn().commit()
 
 
 # =============================================================================
@@ -242,11 +332,12 @@ def index_worker(
     planned:       set[Path],
     planned_lock:  threading.Lock,
     stats:         Stats,
+    db:            "CacheDB | None" = None,
 ) -> None:
     service = _new_service(token_path)
     _recurse(service, folder["id"], folder_dest, instancia,
              seen_files, seen_lock, planned, planned_lock,
-             stats, download_queue)
+             stats, download_queue, db)
     stats.inc("indexed")
 
 
@@ -255,6 +346,7 @@ def _recurse(
     seen_files: set[str], seen_lock: threading.Lock,
     planned: set[Path], planned_lock: threading.Lock,
     stats: Stats, download_queue: "queue.Queue",
+    db: "CacheDB | None" = None,
 ) -> None:
     try:
         children = list(_iter(
@@ -277,7 +369,7 @@ def _recurse(
         if cmime == FOLDER_MIME:
             _recurse(service, cid, local_dir / cname, instancia,
                      seen_files, seen_lock, planned, planned_lock,
-                     stats, download_queue)
+                     stats, download_queue, db)
             continue
 
         if cmime != PDF_MIME:
@@ -294,7 +386,10 @@ def _recurse(
         if _skip(dest, c.get("size")):
             stats.inc("total")
             stats.inc("skipped")
-            download_queue.put(DownloadItem(cid, fname, c.get("size"), dest, instancia))
+            item = DownloadItem(cid, fname, c.get("size"), dest, instancia)
+            if db:
+                db.save_arquivo(item)
+            download_queue.put(item)
             continue
 
         with planned_lock:
@@ -302,7 +397,10 @@ def _recurse(
             planned.add(dest)
 
         stats.inc("total")
-        download_queue.put(DownloadItem(cid, fname, c.get("size"), dest, instancia))
+        item = DownloadItem(cid, fname, c.get("size"), dest, instancia)
+        if db:
+            db.save_arquivo(item)
+        download_queue.put(item)
 
 
 # =============================================================================
@@ -417,6 +515,7 @@ def organize_worker(
     sif:            SifClient,
     lei_dir:        Path,
     stats:          Stats,
+    db:             "CacheDB | None" = None,
 ) -> None:
     while True:
         item = organize_queue.get()
@@ -424,22 +523,74 @@ def organize_worker(
             organize_queue.put(_SENTINEL)
             return
         try:
-            _do_organize(item, sif, lei_dir, stats)
+            _do_organize(item, sif, lei_dir, stats, db)
         except Exception as exc:
             stats.add_error(f"Organize {item.file_name}: {exc}")
 
 
-def _do_organize(item: DownloadItem, sif: SifClient, lei_dir: Path, stats: Stats) -> None:
+_DECISAO_RE = re.compile(r"DISPOSITIVO DA DECIS[AÃ]O", re.IGNORECASE)
+
+
+def _do_organize(item: DownloadItem, sif: SifClient, lei_dir: Path, stats: Stats,
+                 db: "CacheDB | None" = None) -> None:
+    try:
+        _organizar(item, sif, lei_dir, stats, db)
+    finally:
+        # Deleta o bruto após processar, independente do resultado
+        try:
+            item.destination.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _organizar(item: DownloadItem, sif: SifClient, lei_dir: Path, stats: Stats,
+               db: "CacheDB | None" = None) -> None:
+    # Verifica cache SIF antes de abrir o PDF
+    if db:
+        found, cached_leis = db.get_sif(item.file_id)
+        if found:
+            if not cached_leis:
+                stats.inc("sem_lei")
+            else:
+                try:
+                    with pdfplumber.open(item.destination) as pdf:
+                        txt = "\n".join(p.extract_text() or "" for p in pdf.pages[:3])
+                except Exception:
+                    txt = ""
+                if not _DECISAO_RE.search(txt):
+                    stats.inc("sem_lei")
+                    return
+                for lei in sorted(cached_leis):
+                    d = lei_dir / item.instancia / _san_dir(lei)
+                    d.mkdir(parents=True, exist_ok=True)
+                    dst = d / item.destination.name
+                    if not dst.exists():
+                        shutil.copy2(item.destination, dst)
+                    stats.inc("organized")
+                    stats.add_lei(lei, item.instancia)
+            return
+
     try:
         with pdfplumber.open(item.destination) as pdf:
             txt = "\n".join(p.extract_text() or "" for p in pdf.pages[:3])
     except Exception:
         stats.inc("sem_lei")
+        if db:
+            db.save_sif(item.file_id, [])
+        return
+
+    # Descarta imediatamente se não for decisão
+    if not _DECISAO_RE.search(txt):
+        stats.inc("sem_lei")
+        if db:
+            db.save_sif(item.file_id, [])
         return
 
     autos = AUTO_RE.findall(txt)
     if not autos:
         stats.inc("sem_lei")
+        if db:
+            db.save_sif(item.file_id, [])
         return
 
     stats.inc("autos_total", len(autos))
@@ -449,6 +600,9 @@ def _do_organize(item: DownloadItem, sif: SifClient, lei_dir: Path, stats: Stats
         stats.inc("autos_done")
         if lei:
             leis.add(lei)
+
+    if db:
+        db.save_sif(item.file_id, sorted(leis))
 
     if not leis:
         stats.inc("sem_lei")
@@ -513,16 +667,20 @@ def _display(
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Pipeline contínuo: indexa → baixa → organiza por lei.")
-    p.add_argument("--output",          default="votos_relatores_pdfs")
-    p.add_argument("--lei-output",      default="pdfs_por_lei")
-    p.add_argument("--credentials",     default="credentials.json")
-    p.add_argument("--token",           default="token.json")
-    p.add_argument("--instancia",       choices=["1","2","ambas"], default="ambas")
-    p.add_argument("--index-workers",   type=int,   default=20,  help="Workers de indexação (padrão: 20)")
-    p.add_argument("--download-workers",type=int,   default=10,  help="Workers de download (padrão: 10)")
-    p.add_argument("--organize-workers",type=int,   default=8,   help="Workers de organização (padrão: 8)")
-    p.add_argument("--sif-rate",        type=float, default=2.0, help="Consultas SIF/s (padrão: 2.0)")
-    p.add_argument("--so-download",     action="store_true",     help="Só baixa, sem organizar")
+    p.add_argument("--output",           default="votos_relatores_pdfs")
+    p.add_argument("--lei-output",       default="pdfs_por_lei")
+    p.add_argument("--credentials",      default="credentials.json")
+    p.add_argument("--token",            default="token.json")
+    p.add_argument("--cache",            default="pipeline_cache.db", help="Arquivo SQLite de cache (padrão: pipeline_cache.db)")
+    p.add_argument("--instancia",        choices=["1","2","ambas"], default="ambas")
+    p.add_argument("--index-workers",    type=int,   default=20,  help="Workers de indexação (padrão: 20)")
+    p.add_argument("--download-workers", type=int,   default=10,  help="Workers de download (padrão: 10)")
+    p.add_argument("--organize-workers", type=int,   default=8,   help="Workers de organização (padrão: 8)")
+    p.add_argument("--sif-rate",         type=float, default=2.0, help="Consultas SIF/s (padrão: 2.0)")
+    p.add_argument("--so-download",      action="store_true",     help="Só baixa, sem organizar")
+    p.add_argument("--refresh-index",    action="store_true",     help="Ignora cache de índice e reindexe o Drive")
+    p.add_argument("--refresh-sif",      action="store_true",     help="Ignora cache SIF e reconsulta todos os autos")
+    p.add_argument("--no-cache",         action="store_true",     help="Desativa o cache completamente")
     return p.parse_args()
 
 
@@ -539,6 +697,17 @@ def main() -> int:
     token_path   = R(args.token)
     instancias   = ["1","2"] if args.instancia == "ambas" else [args.instancia]
 
+    # Cache SQLite
+    db: CacheDB | None = None
+    if not args.no_cache:
+        db = CacheDB(R(args.cache))
+        if args.refresh_index:
+            db.clear_arquivos()
+            print("Cache de índice limpo.", flush=True)
+        if args.refresh_sif:
+            db.clear_sif()
+            print("Cache SIF limpo.", flush=True)
+
     # Auth interativa (uma vez, no thread principal)
     print("Autenticando...", flush=True)
     try:
@@ -546,81 +715,116 @@ def main() -> int:
     except FileNotFoundError as e:
         print(e, file=sys.stderr); return 2
 
-    # Descobre pastas-raiz (rápido, uma chamada por instância)
-    service = _new_service(token_path)
-    configs = []
-    if "1" in instancias: configs.append(("1a_instancia","sess",is_1a))
-    if "2" in instancias: configs.append(("2a_instancia","voto",is_2a))
-
-    all_folders: list[tuple[dict, Path, str]] = []
-    for subpasta, hint, match_fn in configs:
-        print(f"Buscando pastas {subpasta}...", flush=True)
-        folders = [f for f in _iter(
-            service,
-            f"(trashed=false) and (mimeType='{FOLDER_MIME}') and (name contains '{hint}')",
-            "id,name,mimeType,shortcutDetails",
-        ) if match_fn(f.get("name",""))]
-        print(f"  {len(folders)} pastas encontradas", flush=True)
-        inst_dir = output_dir / subpasta
-        for f in folders:
-            fname = _san(f.get("name", f["id"]))
-            all_folders.append((f, inst_dir / f"{fname} - {f['id'][:8]}", subpasta))
-
-    total_folders = len(all_folders)
-    print(f"\nTotal de pastas-raiz: {total_folders}", flush=True)
-    print(f"Iniciando pipeline: {args.index_workers} index / {args.download_workers} download / {args.organize_workers} organize workers\n", flush=True)
-
     # Filas entre estágios
     download_queue: queue.Queue = queue.Queue(maxsize=500)
     organize_queue: queue.Queue = queue.Queue()
 
     # Estado compartilhado
-    stats       = Stats()
-    seen_files  = set[str]()
-    seen_lock   = threading.Lock()
-    planned     = set[Path]()
-    planned_lock= threading.Lock()
+    stats        = Stats()
+    seen_files   = set[str]()
+    seen_lock    = threading.Lock()
+    planned      = set[Path]()
+    planned_lock = threading.Lock()
 
-    # Display thread
-    stop = threading.Event()
-    disp = threading.Thread(
-        target=_display,
-        args=(stats, total_folders, download_queue, organize_queue, stop),
-        daemon=True,
-    )
-    disp.start()
+    use_cache = db and db.count_arquivos() > 0
+    if use_cache:
+        # Carrega índice do cache — sem chamar a API do Drive
+        cached_items = db.load_arquivos()
+        total_folders = 0
+        print(f"Cache de índice encontrado: {len(cached_items)} arquivos. Pulando indexação.", flush=True)
+        print(f"Iniciando pipeline: {args.download_workers} download / {args.organize_workers} organize workers\n", flush=True)
 
-    sif = SifClient(rate=args.sif_rate) if HAS_PDF_DEPS and not args.so_download else None
+        # Display thread
+        stop = threading.Event()
+        disp = threading.Thread(
+            target=_display,
+            args=(stats, 0, download_queue, organize_queue, stop),
+            daemon=True,
+        )
+        disp.start()
 
-    # Sobe organize pool primeiro (já fica esperando)
-    org_pool = ThreadPoolExecutor(max_workers=args.organize_workers, thread_name_prefix="org")
-    org_futs = []
-    if sif:
-        org_futs = [org_pool.submit(organize_worker, organize_queue, sif, lei_dir, stats)
-                    for _ in range(args.organize_workers)]
+        sif = SifClient(rate=args.sif_rate) if HAS_PDF_DEPS and not args.so_download else None
 
-    # Sobe download pool
-    dl_pool = ThreadPoolExecutor(max_workers=args.download_workers, thread_name_prefix="dl")
-    dl_futs = [dl_pool.submit(download_worker, token_path, download_queue, organize_queue, stats)
-               for _ in range(args.download_workers)]
+        org_pool = ThreadPoolExecutor(max_workers=args.organize_workers, thread_name_prefix="org")
+        org_futs = []
+        if sif:
+            org_futs = [org_pool.submit(organize_worker, organize_queue, sif, lei_dir, stats, db)
+                        for _ in range(args.organize_workers)]
 
-    # Sobe index pool — alimenta download_queue enquanto roda
-    idx_pool = ThreadPoolExecutor(max_workers=args.index_workers, thread_name_prefix="idx")
-    idx_futs = {
-        idx_pool.submit(
-            index_worker, token_path, folder, dest, subpasta,
-            download_queue, seen_files, seen_lock, planned, planned_lock, stats,
-        ): folder
-        for folder, dest, subpasta in all_folders
-    }
+        dl_pool = ThreadPoolExecutor(max_workers=args.download_workers, thread_name_prefix="dl")
+        dl_futs = [dl_pool.submit(download_worker, token_path, download_queue, organize_queue, stats)
+                   for _ in range(args.download_workers)]
 
-    # Aguarda indexação terminar
-    for fut in as_completed(idx_futs):
-        try:
-            fut.result()
-        except Exception as exc:
-            stats.add_error(f"Index: {exc}")
-    idx_pool.shutdown(wait=True)
+        # Alimenta download_queue com itens do cache
+        for item in cached_items:
+            with seen_lock:
+                seen_files.add(item.file_id)
+            stats.inc("total")
+            if _skip(item.destination, item.file_size):
+                stats.inc("skipped")
+            download_queue.put(item)
+
+    else:
+        # Indexação normal via API do Drive
+        service = _new_service(token_path)
+        configs = []
+        if "1" in instancias: configs.append(("1a_instancia","sess",is_1a))
+        if "2" in instancias: configs.append(("2a_instancia","voto",is_2a))
+
+        all_folders: list[tuple[dict, Path, str]] = []
+        for subpasta, hint, match_fn in configs:
+            print(f"Buscando pastas {subpasta}...", flush=True)
+            folders = [f for f in _iter(
+                service,
+                f"(trashed=false) and (mimeType='{FOLDER_MIME}') and (name contains '{hint}')",
+                "id,name,mimeType,shortcutDetails",
+            ) if match_fn(f.get("name",""))]
+            print(f"  {len(folders)} pastas encontradas", flush=True)
+            inst_dir = output_dir / subpasta
+            for f in folders:
+                fname = _san(f.get("name", f["id"]))
+                all_folders.append((f, inst_dir / f"{fname} - {f['id'][:8]}", subpasta))
+
+        total_folders = len(all_folders)
+        print(f"\nTotal de pastas-raiz: {total_folders}", flush=True)
+        print(f"Iniciando pipeline: {args.index_workers} index / {args.download_workers} download / {args.organize_workers} organize workers\n", flush=True)
+
+        # Display thread
+        stop = threading.Event()
+        disp = threading.Thread(
+            target=_display,
+            args=(stats, total_folders, download_queue, organize_queue, stop),
+            daemon=True,
+        )
+        disp.start()
+
+        sif = SifClient(rate=args.sif_rate) if HAS_PDF_DEPS and not args.so_download else None
+
+        org_pool = ThreadPoolExecutor(max_workers=args.organize_workers, thread_name_prefix="org")
+        org_futs = []
+        if sif:
+            org_futs = [org_pool.submit(organize_worker, organize_queue, sif, lei_dir, stats, db)
+                        for _ in range(args.organize_workers)]
+
+        dl_pool = ThreadPoolExecutor(max_workers=args.download_workers, thread_name_prefix="dl")
+        dl_futs = [dl_pool.submit(download_worker, token_path, download_queue, organize_queue, stats)
+                   for _ in range(args.download_workers)]
+
+        idx_pool = ThreadPoolExecutor(max_workers=args.index_workers, thread_name_prefix="idx")
+        idx_futs = {
+            idx_pool.submit(
+                index_worker, token_path, folder, dest, subpasta,
+                download_queue, seen_files, seen_lock, planned, planned_lock, stats, db,
+            ): folder
+            for folder, dest, subpasta in all_folders
+        }
+
+        for fut in as_completed(idx_futs):
+            try:
+                fut.result()
+            except Exception as exc:
+                stats.add_error(f"Index: {exc}")
+        idx_pool.shutdown(wait=True)
 
     # Sinaliza fim para download workers
     download_queue.put(_SENTINEL)
