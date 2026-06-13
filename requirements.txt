@@ -5,3 +5,4 @@ beautifulsoup4
 lxml
 pdfplumber
 requests
+docx2txt
